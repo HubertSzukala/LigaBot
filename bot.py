@@ -59,9 +59,9 @@ intents = discord.Intents.default()
 client = discord.Client(intents=intents)
 
 puuid_cache = {}
-champion_map = {}       # {championId: {"name": "Lee Sin", "key": "LeeSin"}}
+champion_map = {}       # {championId: {"name": "Lee Sin", "id": "LeeSin"}}
 ddragon_version = None
-# Group active games by game_id so duo/flex stacks only trigger one embed
+# Group active games by game_id so duo/flex stacks only trigger one message
 active_matches = {}
 
 
@@ -281,17 +281,29 @@ async def check_lol_matches():
         icon_url = get_champion_icon_url(p.get("champion_key"))
         if icon_url:
           embed.set_thumbnail(url=icon_url)
+        await channel.send(embed=embed)
       else:
+        embeds = []
         names = ", ".join(p["name"] for p in players.values())
-        embed = discord.Embed(
-            title=f"🎮 {names} started a match together",
-            description=f"**Mode:** {mode} ({len(players)} players)",
-            color=COLOR_START,
-        )
-        for p in players.values():
+        for idx, p in enumerate(players.values()):
+          embed = discord.Embed(
+              title=(
+                  f"🎮 {names} started a match together" if idx == 0 else None
+              ),
+              description=(
+                  f"**Mode:** {mode} ({len(players)} players)"
+                  if idx == 0
+                  else None
+              ),
+              color=COLOR_START,
+          )
           embed.add_field(name=p["name"], value=p["champion"], inline=True)
+          icon_url = get_champion_icon_url(p.get("champion_key"))
+          if icon_url:
+            embed.set_thumbnail(url=icon_url)
+          embeds.append(embed)
 
-      await channel.send(embed=embed)
+        await channel.send(embeds=embeds)
 
     # --- 2. END MATCH EMBEDS ---
     finished_ids = [gid for gid in active_matches if gid not in current_games]
@@ -350,28 +362,41 @@ async def check_lol_matches():
             embed.set_thumbnail(url=icon_url)
           await channel.send(embed=embed)
       else:
+        embeds = []
         names = ", ".join(p["name"] for p in players.values())
-        embed = discord.Embed(
-            title=f"{title_prefix} — {names}",
-            description=f"**Mode:** {mode} • **Duration:** {duration_str}",
-            color=color,
-        )
-        for puuid, p_info in players.items():
+        for idx, (puuid, p_info) in enumerate(players.items()):
           res = results.get(puuid)
-          if res:
-            kda = f"{res['kills']}/{res['deaths']}/{res['assists']}"
-            value_lines = [
-                f"**Champion:** {p_info['champion']}",
-                f"**KDA:** {kda}",
-            ]
-            if puuid in lp_changes:
-              value_lines.append(f"**LP:** {lp_changes[puuid]}")
-            embed.add_field(
-                name=p_info["name"],
-                value="\n".join(value_lines),
-                inline=True,
-            )
-        await channel.send(embed=embed)
+          if not res:
+            continue
+          kda = f"{res['kills']}/{res['deaths']}/{res['assists']}"
+          value_lines = [
+              f"**Champion:** {p_info['champion']}",
+              f"**KDA:** {kda}",
+          ]
+          if puuid in lp_changes:
+            value_lines.append(f"**LP:** {lp_changes[puuid]}")
+
+          embed = discord.Embed(
+              title=f"{title_prefix} — {names}" if idx == 0 else None,
+              description=(
+                  f"**Mode:** {mode} • **Duration:** {duration_str}"
+                  if idx == 0
+                  else None
+              ),
+              color=color,
+          )
+          embed.add_field(
+              name=p_info["name"],
+              value="\n".join(value_lines),
+              inline=True,
+          )
+          icon_url = get_champion_icon_url(p_info.get("champion_key"))
+          if icon_url:
+            embed.set_thumbnail(url=icon_url)
+          embeds.append(embed)
+
+        if embeds:
+          await channel.send(embeds=embeds)
 
       del active_matches[game_id]
 
