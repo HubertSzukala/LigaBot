@@ -1,4 +1,4 @@
-# LoL Match Tracker Bot
+# LigaBot
 
 A lightweight Discord bot written in Python that monitors a list of League of Legends players using the Riot Games API. It posts a notification when someone starts a match, groups friends playing together into a single message, and follows up with the final score and Solo/Duo LP changes once the game wraps up.
 
