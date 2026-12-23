@@ -49,12 +49,19 @@ RANK_VALUES = {
     "I": 300,
 }
 
+# Embed colors
+COLOR_START = 0x3498DB   # Blue
+COLOR_WIN = 0x2ECC71     # Green
+COLOR_LOSS = 0xE74C3C    # Red
+COLOR_REMAKE = 0xF1C40F  # Yellow
+
 intents = discord.Intents.default()
 client = discord.Client(intents=intents)
 
 puuid_cache = {}
-champion_map = {}
-# Group active games by game_id so duo/flex stacks only trigger one message
+champion_map = {}       # {championId: {"name": "Lee Sin", "key": "LeeSin"}}
+ddragon_version = None
+# Group active games by game_id so duo/flex stacks only trigger one embed
 active_matches = {}
 
 
@@ -85,22 +92,32 @@ def format_lp_change(before, after):
   return diff_str
 
 
+def get_champion_icon_url(champ_key):
+  if not ddragon_version or not champ_key:
+    return None
+  return f"https://ddragon.leagueoflegends.com/cdn/{ddragon_version}/img/champion/{champ_key}.png"
+
+
 async def load_champions(session):
+  global ddragon_version
   versions_url = "https://ddragon.leagueoflegends.com/api/versions.json"
   async with session.get(versions_url) as resp:
     if resp.status != 200:
       return
-    latest_version = (await resp.json())[0]
+    ddragon_version = (await resp.json())[0]
 
-  champ_url = f"https://ddragon.leagueoflegends.com/cdn/{latest_version}/data/en_US/champion.json"
+  champ_url = f"https://ddragon.leagueoflegends.com/cdn/{ddragon_version}/data/en_US/champion.json"
   async with session.get(champ_url) as resp:
     if resp.status != 200:
       return
     data = (await resp.json())["data"]
     for champ in data.values():
-      champion_map[int(champ["key"])] = champ["name"]
+      champion_map[int(champ["key"])] = {
+          "name": champ["name"],
+          "id": champ["id"],  # Used for Data Dragon icon filenames (e.g. "MonkeyKing")
+      }
 
-  print(f"Loaded {len(champion_map)} champions (patch {latest_version})")
+  print(f"Loaded {len(champion_map)} champions (patch {ddragon_version})")
 
 
 async def get_puuid(session, game_name, tag_line):
@@ -156,18 +173,31 @@ async def get_match_results(session, match_id, target_puuids):
       return None
 
     data = await resp.json()
-    results = {}
-    for p in data.get("info", {}).get("participants", []):
+    info = data.get("info", {})
+    game_duration = info.get("gameDuration", 0)
+    participants = info.get("participants", [])
+
+    is_remake = game_duration < 300 or any(
+        p.get("gameEndedInEarlySurrender", False) for p in participants
+    )
+
+    player_results = {}
+    for p in participants:
       puuid = p.get("puuid")
       if puuid in target_puuids:
-        results[puuid] = {
+        player_results[puuid] = {
             "win": p.get("win", False),
             "kills": p.get("kills", 0),
             "deaths": p.get("deaths", 0),
             "assists": p.get("assists", 0),
             "champion": p.get("championName", "Unknown"),
         }
-    return results
+
+    return {
+        "duration": game_duration,
+        "is_remake": is_remake,
+        "players": player_results,
+    }
 
 
 @tasks.loop(seconds=60)
@@ -208,24 +238,30 @@ async def check_lol_matches():
         }
 
       champ_name = "Unknown"
+      champ_key = None
       for participant in game_data.get("participants", []):
         if participant.get("puuid") == puuid:
           champ_id = participant.get("championId")
-          champ_name = champion_map.get(champ_id, f"Champion #{champ_id}")
+          champ_entry = champion_map.get(champ_id)
+          if champ_entry:
+            champ_name = champ_entry["name"]
+            champ_key = champ_entry["id"]
+          else:
+            champ_name = f"Champion #{champ_id}"
           break
 
       current_games[game_id]["players"][puuid] = {
           "name": game_name,
           "champion": champ_name,
+          "champion_key": champ_key,
           "rank_before": None,
       }
 
-    # Notify about newly started matches
+    # --- 1. START MATCH EMBEDS ---
     for game_id, info in current_games.items():
       if game_id in active_matches:
         continue
 
-      # Snapshot Solo/Duo rank right when the match starts
       if info["queue_id"] == SOLO_DUO_QUEUE_ID:
         for puuid, p_data in info["players"].items():
           p_data["rank_before"] = await get_solo_duo_rank(session, puuid)
@@ -236,23 +272,28 @@ async def check_lol_matches():
 
       if len(players) == 1:
         p = next(iter(players.values()))
-        await channel.send(
-            f"🎮 **{p['name']}** just started a game!\n"
-            f"• **Mode:** {mode}\n"
-            f"• **Champion:** {p['champion']}"
+        embed = discord.Embed(
+            title=f"🎮 {p['name']} just started a match",
+            description=f"**Mode:** {mode}",
+            color=COLOR_START,
         )
+        embed.add_field(name="Champion", value=p["champion"], inline=True)
+        icon_url = get_champion_icon_url(p.get("champion_key"))
+        if icon_url:
+          embed.set_thumbnail(url=icon_url)
       else:
-        names = ", ".join(f"**{p['name']}**" for p in players.values())
-        champ_lines = "\n".join(
-            f"  • **{p['name']}** — {p['champion']}" for p in players.values()
+        names = ", ".join(p["name"] for p in players.values())
+        embed = discord.Embed(
+            title=f"🎮 {names} started a match together",
+            description=f"**Mode:** {mode} ({len(players)} players)",
+            color=COLOR_START,
         )
-        await channel.send(
-            f"🎮 {names} just started a game together (**{len(players)}** players)!\n"
-            f"• **Mode:** {mode}\n"
-            f"{champ_lines}"
-        )
+        for p in players.values():
+          embed.add_field(name=p["name"], value=p["champion"], inline=True)
 
-    # Check matches that disappeared from spectator API
+      await channel.send(embed=embed)
+
+    # --- 2. END MATCH EMBEDS ---
     finished_ids = [gid for gid in active_matches if gid not in current_games]
 
     for game_id in finished_ids:
@@ -260,56 +301,77 @@ async def check_lol_matches():
       players = match_info["players"]
       target_puuids = set(players.keys())
 
-      results = await get_match_results(session, game_id, target_puuids)
-      if not results:
+      match_data = await get_match_results(session, game_id, target_puuids)
+      if not match_data or not match_data["players"]:
         continue  # Riot API sometimes takes a moment to index finished games
 
       mode = match_info["mode"]
+      is_remake = match_data["is_remake"]
+      results = match_data["players"]
       is_solo_duo = match_info["queue_id"] == SOLO_DUO_QUEUE_ID
 
-      # Fetch updated LP only for Ranked Solo/Duo
       lp_changes = {}
-      if is_solo_duo:
+      if is_solo_duo and not is_remake:
         for puuid, p_info in players.items():
           rank_after = await get_solo_duo_rank(session, puuid)
           lp_text = format_lp_change(p_info.get("rank_before"), rank_after)
           if lp_text:
             lp_changes[puuid] = lp_text
 
+      duration_min = match_data["duration"] // 60
+      duration_sec = match_data["duration"] % 60
+      duration_str = f"{duration_min}:{duration_sec:02d}"
+
+      if is_remake:
+        color = COLOR_REMAKE
+        title_prefix = "🔄 REMAKE"
+      else:
+        first_res = next(iter(results.values()))
+        color = COLOR_WIN if first_res["win"] else COLOR_LOSS
+        title_prefix = "🏆 VICTORY" if first_res["win"] else "💀 DEFEAT"
+
       if len(players) == 1:
         puuid = next(iter(target_puuids))
         p_info = players[puuid]
         res = results.get(puuid)
         if res:
-          outcome = "🏆 **VICTORY!**" if res["win"] else "💀 **DEFEAT!**"
           kda = f"{res['kills']}/{res['deaths']}/{res['assists']}"
-          lp_line = f"\n• **LP:** {lp_changes[puuid]}" if puuid in lp_changes else ""
-          await channel.send(
-              f"{outcome} **{p_info['name']}** finished the match.\n"
-              f"• **Mode:** {mode}\n"
-              f"• **Champion:** {p_info['champion']}\n"
-              f"• **KDA:** {kda}{lp_line}"
+          embed = discord.Embed(
+              title=f"{title_prefix} — {p_info['name']}",
+              description=f"**Mode:** {mode} • **Duration:** {duration_str}",
+              color=color,
           )
+          embed.add_field(name="Champion", value=p_info["champion"], inline=True)
+          embed.add_field(name="KDA", value=kda, inline=True)
+          if puuid in lp_changes:
+            embed.add_field(name="LP Change", value=lp_changes[puuid], inline=True)
+          icon_url = get_champion_icon_url(p_info.get("champion_key"))
+          if icon_url:
+            embed.set_thumbnail(url=icon_url)
+          await channel.send(embed=embed)
       else:
-        first_res = next(iter(results.values()))
-        outcome = "🏆 **VICTORY!**" if first_res["win"] else "💀 **DEFEAT!**"
-        names = ", ".join(f"**{p['name']}**" for p in players.values())
-
-        stats = []
+        names = ", ".join(p["name"] for p in players.values())
+        embed = discord.Embed(
+            title=f"{title_prefix} — {names}",
+            description=f"**Mode:** {mode} • **Duration:** {duration_str}",
+            color=color,
+        )
         for puuid, p_info in players.items():
           res = results.get(puuid)
           if res:
             kda = f"{res['kills']}/{res['deaths']}/{res['assists']}"
-            lp_suffix = f" | **{lp_changes[puuid]}**" if puuid in lp_changes else ""
-            stats.append(
-                f"  • **{p_info['name']}** ({p_info['champion']}): **{kda}**{lp_suffix}"
+            value_lines = [
+                f"**Champion:** {p_info['champion']}",
+                f"**KDA:** {kda}",
+            ]
+            if puuid in lp_changes:
+              value_lines.append(f"**LP:** {lp_changes[puuid]}")
+            embed.add_field(
+                name=p_info["name"],
+                value="\n".join(value_lines),
+                inline=True,
             )
-
-        await channel.send(
-            f"{outcome} Match finished ({names}).\n"
-            f"• **Mode:** {mode}\n"
-            + "\n".join(stats)
-        )
+        await channel.send(embed=embed)
 
       del active_matches[game_id]
 
